@@ -1,0 +1,8 @@
+.vite/
+.venv/
+.pytest_cache/
+.gradle/
+.gradio/
+venv/
+node_modules/
+tests/
