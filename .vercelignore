@@ -1,0 +1,7 @@
+legacy/
+tests/
+venv/
+__pycache__/
+*.bmp
+*.tif
+*.tiff
