@@ -106,6 +106,12 @@ not general performance claims.
 
 # Historical pre-research-code audit (superseded)
 
+> This section is retained as an archival assessment of the pre-`CAPXRC01`
+> implementation. Its conclusions, source line references, and unverified-item
+> lists describe the earlier static CAPX codec and are not statements about the
+> current research codec or UI. The current implementation and validation
+> evidence are summarized above and in the latest verification section below.
+
 **Audit date:** 2026-12-12  
 **Scope:** Compare the current React/FastAPI/Pyodide application and its archived Streamlit implementation with the research requirements supplied as “Pasted text #1”. This is a read-only audit of the implementation; no codec behavior was changed for this report.
 
@@ -232,7 +238,11 @@ The root [app.py](./app.py) exports the FastAPI instance as top-level `app`, res
 
 The Vercel documentation checked on 2026-12-12 supports root `app.py` ASGI entrypoints, this FastAPI frontend/CDN pattern, and function configuration keyed by the resolved entrypoint. Standard Function request and response bodies are limited to 4.5 MB. The current compression and decompression paths keep individual API files below that limit (3 MiB input, 4 MiB CAPX output/input), and larger image files are routed to browser processing. Vercel's 20 MiB request-body beta requires additional configuration and a paid Pro/Enterprise performance tier; this app does not depend on it.
 
-**Caveat:** `/api/verify` accepts two multipart files, each with its own limit. Their combined body can exceed Vercel's 4.5 MB request cap even though each individual file is within its limit. The current frontend does not call this endpoint, but direct API clients can encounter Vercel's 413 before FastAPI handles the request. Add an aggregate request budget or document a smaller combined limit.
+**Earlier audit caveat (resolved):** the current `/api/verify` implementation
+checks the complete multipart request and limits combined file bytes to below
+4 MiB, reserving space for multipart overhead
+([`_check_verify_request()`](./api/index.py)). This remains below Vercel's
+standard 4.5 MB request-body limit.
 
 The configured 60-second duration is below the current Hobby maximum, but real function CPU quotas, bundle size, cold-start behavior, and live routing have not been verified by a Vercel deployment. **A local build and API tests do not prove a successful production deployment.** The configuration appears aligned with the current documented model, but deployment remains unverified.
 

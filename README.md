@@ -33,8 +33,8 @@ codec parameters.
 - Small files use FastAPI; larger files are processed by the original Python
   codec inside a lazy-loaded Pyodide Web Worker. Large-file processing does not
   upload image contents to the backend or a CDN.
-- Files are not saved to persistent storage. JPEG-LS comparison is not offered
-  because it was already removed from the original application.
+- Files are not saved to persistent storage. JPEG-LS comparison is not exposed
+  in the app; the optional local benchmark uses a genuine JPEG-LS implementation.
 
 ## Resource limits
 
@@ -70,7 +70,7 @@ The codec is sequential Python. In a browser-worker test, `sample2.bmp`
 research codec: approximately 1.92 MiB CAPX, 58.820 s encoding,
 104.665 s verified decoding, MSE 0, PSNR infinity, and exact pixel equality.
 The measured file ratio was 3.67×, space saved 72.7%, and standard rate 6.54
-bpp (2.18 bits per channel sample). These are actual results from this local
+bpp (2.18 bits per channel sample). These are actual results from a local
 browser run, not a performance guarantee. The codec work took approximately
 2m43s, excluding runtime startup.
 
@@ -84,13 +84,16 @@ the research codec, preserved legacy codec, and PNG on a real image. The script
 isolates each codec in a separate process and records file efficiency, timing,
 pixel verification, and process working-set memory. Genuine JPEG-LS is also
 measured only when the optional `imagecodecs` package is installed; otherwise
-the report explicitly marks it unavailable.
+the report explicitly marks it unavailable. The measured multi-image matrix is
+in [`BENCHMARKING.md`](./BENCHMARKING.md); `imagecodecs` is installed only in
+an isolated local benchmark environment, not in production dependencies.
 
-The earlier browser upload path was also smoke-tested with BMP fixtures totaling
-1, 5, 10, 20, 30, 40, and 50 million bytes; each reconstructed its 128 × 128
-RGB pixels exactly. The larger fixtures contained trailing padding, so this
-validates the byte-size routing and transfer path, **not** processing a
-high-resolution 50 MB raster. The pixel limit above still applies.
+No genuine high-resolution image near 50 MB has been processed. The earlier
+byte-size routing checks used padded small fixtures and are **not** evidence of
+50 MB image processing. The largest real browser workload recorded here is
+`sample2.bmp` (7,376,082 bytes, 2,457,600 pixels); it reconstructed exactly.
+The advertised 50,000,000-byte limit is an upload ceiling, not a demonstrated
+workload guarantee.
 
 CAPX files that exceed the API's 250,000-pixel limit are retried in the browser
 worker when they remain under the browser limit. The API and browser worker use
@@ -183,16 +186,23 @@ algorithm verification evidence and remaining research limitations.
    Vercel's function bundle. The FastAPI frontend configuration promotes `dist/`
    to the CDN and excludes the static source files from the Python bundle.
 3. Use the included [`vercel.json`](./vercel.json): build output is `dist` and
-   the Python function's maximum duration is 60 seconds.
+   the Python function's maximum duration is 60 seconds. Unneeded frontend,
+   test, benchmark, local-environment, and image-fixture files are excluded
+   from the Python function bundle.
 4. Deploy with the Vercel Git integration or `npx vercel --prod`.
 5. Check `/api/health`, then test a small PNG. Review function logs if a request
    is rejected or reaches its execution limit.
 
 Vercel's current Python runtime documentation supports FastAPI ASGI entrypoints
-and frontend assets promoted to the CDN with `app.frontend`. Function request
-and response bodies remain limited to 4.5 MB under the default configuration;
-this app's caps intentionally fit below those limits. No paid Vercel service is
-required to use the published size and time limits. See the [official Python
+and frontend assets promoted to the CDN with `app.frontend`. Standard request
+and response bodies are limited to 4.5 MB; a 20 MiB request-body beta requires
+Fluid Compute and a Pro/Enterprise Performance configuration, so this app does
+not rely on it. The API's 3 MiB image and 4 MiB CAPX caps stay below standard
+limits, with larger image inputs handled in the browser. Hobby functions have
+a 300-second maximum duration and 2 GB maximum memory; this function is
+configured for 60 seconds. Python function bundles have a 500 MB uncompressed
+limit. No paid Vercel service is required for the configured design, but no
+live Vercel deployment has been run from this workspace. See the [official Python
 runtime docs](https://vercel.com/docs/functions/runtimes/python),
 [FastAPI deployment guide](https://vercel.com/docs/frameworks/backend/fastapi),
 and [Function limits](https://vercel.com/docs/functions/limitations) for the
