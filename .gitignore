@@ -3,12 +3,14 @@
 __pycache__/
 *.pyc
 *.pyo
+*.py[cod]
+*.egg-info/
 .vite/
 .venv/
 venv/
 node_modules/
 dist/
+build/
 .pytest_cache/
 .env
 .env.local
-"@ | Add-Content -Encoding utf8 .gitignore
