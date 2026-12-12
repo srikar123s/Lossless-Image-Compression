@@ -1,608 +1,229 @@
 # CAP-RC+++ — Context-Adaptive Lossless Image Compression
 
-CAP-RC+++ is a Python and Streamlit application that demonstrates custom,
-context-adaptive, lossless image compression. Users can upload BMP, TIFF, and
-PNG images, compress them with a custom 24-bit range coder, reconstruct them,
-compare the results, and download the generated files and metrics.
+CAP-RC+++ is an educational lossless image-compression research demonstration.
+The default codec uses the specified exact integer-rational predictor, four
+online adaptive context models, a 24-bit range coder, and a versioned `CAPXRC01`
+container. The Streamlit interface has been replaced with a React/Vite frontend
+and a stateless FastAPI backend configured for Vercel.
 
-**Project type:** Python | Streamlit | Image Processing | Data Compression
+The prior static-model CAPX codec is preserved in
+[`compression/legacy_engine.py`](./compression/legacy_engine.py) for decoding
+historical files and explicit compatibility experiments. New compression uses
+the research codec; the decoder automatically dispatches by container magic.
+The original Streamlit source remains in
+[`legacy/streamlit_app.py`](./legacy/streamlit_app.py). See
+[`compression/FORMAT.md`](./compression/FORMAT.md) for the versioned format and
+codec parameters.
 
----
+## Features
 
-## 1. Overview
+- Upload multiple BMP, PNG, or TIFF images up to 50,000,000 bytes each; process
+  them one at a time.
+- Compress and decompress CAPX files, including compatible legacy files.
+- Verify exact grayscale/RGB pixel equality; report source and raw-buffer
+  sizes, both compression ratios, space change, standard bits per pixel, bits
+  per channel sample, MSE, PSNR, codec version, and measured encode/decode time.
+- View original and reconstructed previews; download CAPX/PNG files, CSV
+  metrics, or a ZIP of the batch.
+- Prediction-residual heatmap, zero-error verification map, and residual
+  histogram for research diagnostics.
+- Interactive Recharts comparison for multi-image compression.
+- Light/dark mode, responsive layout, drag-and-drop input, and accessible
+  status/error feedback.
+- Small files use FastAPI; larger files are processed by the original Python
+  codec inside a lazy-loaded Pyodide Web Worker. Large-file processing does not
+  upload image contents to the backend or a CDN.
+- Files are not saved to persistent storage. JPEG-LS comparison is not offered
+  because it was already removed from the original application.
 
-CAP-RC+++ explores how image prediction, color decorrelation, residual coding,
-and range coding can be combined into a practical compression pipeline.
+## Resource limits
 
-The application provides a browser-based interface rather than requiring users
-to run individual Python functions. It processes one or many images, displays
-compression statistics, visualizes reconstruction quality, and performs a
-round-trip decode immediately after encoding.
+Vercel Functions have a **4.5 MB** request and response body limit by default.
+The app avoids sending large files through that limit: browser requests stay
+within conservative API caps, and larger work is run locally in a Web Worker.
+The browser-processing limit is separate from the upload-size limit:
 
-The project is primarily intended for:
+| Limit | Value |
+| --- | ---: |
+| Per-file upload | 50,000,000 bytes |
+| Aggregate selected batch | 100,000,000 bytes |
+| ZIP input data | 100,000,000 bytes |
+| Image area in the browser | 17,000,000 pixels |
+| Image sent to FastAPI | 3 MiB |
+| CAPX sent to FastAPI | 4 MiB |
+| API image area | 250,000 pixels |
+| API function duration | 60 seconds |
 
-- Learning and demonstrating lossless image-compression concepts
-- Comparing compression behavior across different images
-- Inspecting prediction and reconstruction results
-- Experimenting with custom entropy-coding implementations
+Images above the applicable pixel limit are rejected, **not resized**. Files
+larger than the API thresholds stay in the browser. The browser worker downloads
+the version-pinned Pyodide runtime and its `numpy`, Pillow, and `bitarray`
+packages from jsDelivr only when needed. This is a static runtime download, not
+a paid API or image-storage service; image contents are not sent to jsDelivr.
+The initial page does not load or initialize Python, so it remains available
+without waiting for a backend function to wake up. Browser memory and CPU still
+limit practical workload size, and a 50 MB file is not a promise that an image
+with arbitrary pixel dimensions can be processed. No paid service is required
+for this hybrid design.
 
-The generated `.bin` file uses a project-specific format and is not a
-standard PNG, TIFF, JPEG, or broadly compatible image format.
+The codec is sequential Python. In a browser-worker test, `sample2.bmp`
+(1,920 × 1,280; 2,457,600 pixels; 7,376,082 bytes) completed with the current
+research codec: approximately 1.92 MiB CAPX, 58.820 s encoding,
+104.665 s verified decoding, MSE 0, PSNR infinity, and exact pixel equality.
+The measured file ratio was 3.67×, space saved 72.7%, and standard rate 6.54
+bpp (2.18 bits per channel sample). These are actual results from this local
+browser run, not a performance guarantee. The codec work took approximately
+2m43s, excluding runtime startup.
 
-## 2. Problem Statement
+Large jobs run sequentially in a Web Worker, show elapsed time, and can be
+cancelled. The pixel limit is a hard safety ceiling, not a processing-time or
+memory guarantee. A 17-million-pixel RGB raster can require substantial memory
+and may take many minutes with the current Python implementation. Compression
+results vary by image and metadata can make an output larger than its input.
+Use `python scripts/benchmark_codecs.py --image <path> --trials 3` to compare
+the research codec, preserved legacy codec, and PNG on a real image. The script
+isolates each codec in a separate process and records file efficiency, timing,
+pixel verification, and process working-set memory. Genuine JPEG-LS is also
+measured only when the optional `imagecodecs` package is installed; otherwise
+the report explicitly marks it unavailable.
 
-Image files contain substantial spatial and channel redundancy. Neighboring
-pixels are often similar, and RGB channels frequently contain correlated
-information. Storing every pixel directly is therefore inefficient.
+The earlier browser upload path was also smoke-tested with BMP fixtures totaling
+1, 5, 10, 20, 30, 40, and 50 million bytes; each reconstructed its 128 × 128
+RGB pixels exactly. The larger fixtures contained trailing padding, so this
+validates the byte-size routing and transfer path, **not** processing a
+high-resolution 50 MB raster. The pixel limit above still applies.
 
-Standard image formats solve this problem with established codecs, but they
-hide many of the steps involved. This project addresses the educational and
-experimental problem of implementing a complete compression workflow:
+CAPX files that exceed the API's 250,000-pixel limit are retried in the browser
+worker when they remain under the browser limit. The API and browser worker use
+decoded grayscale or RGB pixels. Alpha, source metadata, and original file
+bytes are not encoded. `CAPXRC01` validates payload and pixel digests; the
+unversioned legacy format has no checksum and may not detect arbitrary damage
+without an original image for `/api/verify`.
 
-1. Transform image data into a more compressible representation.
-2. Predict each pixel using nearby pixels.
-3. Encode only the prediction residual.
-4. Model residual frequencies by local context.
-5. Store enough metadata to decode the compressed stream.
-6. Verify that decoding reproduces the processed image exactly.
+## Local development
 
-## 3. Objectives
+Requirements: Python 3.12 recommended, Node.js 20.19+ and npm.
 
-The main objectives are:
-
-- Build a working custom lossless image-compression pipeline.
-- Use YCoCg color decorrelation to reduce inter-channel redundancy.
-- Use gradient-aware neighboring-pixel prediction.
-- Divide residuals into multiple local contexts.
-- Encode context-specific symbols with range coding.
-- Implement both encoding and decoding in the same application.
-- Provide measurable output such as file size, compression ratio, PSNR, and
-  processing time.
-- Make the algorithm accessible through a simple Streamlit UI.
-- Support batch processing and downloadable result summaries.
-
-## 4. Key Features
-
-### Input and processing
-
-- Upload one or more BMP, TIFF, or PNG files.
-- Convert inputs to RGB before processing.
-- Resize images above 2,000,000 pixels to keep hosted processing practical.
-- Process each image independently.
-- Continue processing other files if one uploaded file fails.
-
-### Compression and reconstruction
-
-- Convert RGB data to YCoCg-like components.
-- Predict pixels using left, upper, and upper-left neighbors.
-- Select one of four contexts based on local gradients.
-- Build context-specific symbol and frequency tables.
-- Encode residuals with a custom 24-bit range encoder.
-- Decode the generated stream immediately.
-- Reconstruct the RGB image and save it as PNG.
-
-### Results and downloads
-
-- Original and compressed sizes
-- Compression ratio
-- Space saved percentage
-- Resolution
-- Compression time
-- Decompression time
-- PSNR
-- Original/reconstructed image comparison
-- Residual visualization
-- Per-image `.bin` and reconstructed `.png` downloads
-- CSV results download
-- ZIP archive containing generated output files
-- Batch compression-ratio and PSNR charts
-
-## 5. Screenshots & Demo
-
-The application is interactive and runs in a browser through Streamlit.
-
-### Main workflow
-
-1. Start the Streamlit application.
-2. Open the **Upload Images** control.
-3. Select one or more supported files.
-4. Select **Start Compression**.
-5. Review the metrics and reconstruction result.
-6. Download the compressed and reconstructed files.
-
-### Expected UI areas
-
-- **Upload area:** Select supported images.
-- **Compression results:** View file-size and quality metrics.
-- **Image comparison:** Compare original and reconstructed images.
-- **Processing details:** Inspect dimensions and timing.
-- **Downloads:** Save compressed binary and reconstructed PNG files.
-- **Batch results:** Review a table and charts when multiple images are used.
-
-No hosted demo URL or committed screenshot assets are currently included.
-Screenshots can be added later under a `docs/` or `screenshots/` directory.
-
-## 6. System Architecture
-
-The system is a single-process Streamlit application:
-
-```text
-User browser
-    |
-    v
-Streamlit interface (app.py)
-    |
-    v
-Input validation and Pillow image loading
-    |
-    v
-RGB -> YCoCg decorrelation
-    |
-    v
-Contextual pixel prediction
-    |
-    v
-Residual collection and frequency tables
-    |
-    v
-24-bit range encoding
-    |
-    v
-CAPX binary container (.bin)
-    |
-    v
-Range decoding and residual reconstruction
-    |
-    v
-YCoCg -> RGB conversion
-    |
-    v
-PNG output, metrics, visualizations, and downloads
-```
-
-### Main components
-
-| Component | Responsibility |
-| --- | --- |
-| Streamlit UI | Upload controls, progress state, metrics, images, and downloads |
-| Pillow | Read input images and write reconstructed PNGs |
-| NumPy | Store and transform image arrays |
-| Predictor | Estimate pixel values from neighboring pixels |
-| Context model | Select one of four local gradient contexts |
-| Range encoder | Convert residual symbols into a compact bit stream |
-| Range decoder | Reconstruct symbols from the compressed stream |
-| CAPX writer/reader | Store and recover dimensions, tables, offsets, and data |
-| Matplotlib/Pandas | Create charts, tables, CSV output, and residual visuals |
-
-## 7. Technology Stack
-
-| Technology | Use |
-| --- | --- |
-| Python 3.11 | Application runtime |
-| Streamlit | Interactive web interface |
-| NumPy | Image arrays and numerical calculations |
-| Pillow | Image decoding and PNG encoding |
-| bitarray | Bit-level range-coded data storage |
-| Pandas | Result tables and CSV generation |
-| Matplotlib | Comparison images and batch charts |
-| Plotly | Included visualization dependency |
-| GitHub Codespaces/Dev Containers | Optional development environment |
-
-Dependencies are declared in [`requirements.txt`](./requirements.txt), and
-the runtime version is declared in [`runtime.txt`](./runtime.txt).
-
-## 8. Project Structure
-
-```text
-.
-├── app.py
-├── requirements.txt
-├── runtime.txt
-├── README.md
-├── .devcontainer/
-│   └── devcontainer.json
-├── sample1 (1).bmp
-├── sample2.bmp
-├── convertico-coffee-bean-24-bit-bmp.bmp
-└── file_example_TIFF_1MB.tiff
-```
-
-### Important files
-
-- [`app.py`](./app.py): Streamlit UI, codec implementation, decoder, metrics,
-  charts, and download generation.
-- [`requirements.txt`](./requirements.txt): Python package dependencies.
-- [`runtime.txt`](./runtime.txt): Python runtime declaration.
-- [`.devcontainer/devcontainer.json`](./.devcontainer/devcontainer.json):
-  Python development-container and port-forwarding configuration.
-- Sample image files: Example inputs for manual testing.
-
-## 9. Installation & Setup
-
-### Prerequisites
-
-- Python 3.11 recommended
-- `pip`
-- A supported operating system
-- Enough memory for the image being processed
-
-### Windows PowerShell
+### Backend
 
 ```powershell
-py -3.11 -m venv .venv
+py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
+python -m uvicorn app:app --reload --port 8000
 ```
 
-If PowerShell prevents script activation, activate the environment using its
-Python executable directly:
+### Frontend
+
+In a second terminal:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+npm install
+npm run dev
 ```
 
-### macOS/Linux
+Vite runs at `http://localhost:5173`. Configure the local Vite proxy to call
+FastAPI at port 8000 using the proxy in `vite.config.js`.
 
-```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
+To run both services as a production-like Vercel setup, use the Vercel CLI:
+
+```powershell
+npm install
+npm run build
 python -m pip install -r requirements.txt
+npx vercel dev
 ```
 
-## 10. Environment Configuration
+The local Vercel CLI may require a linked project for full parity. `app.py`
+exports the FastAPI ASGI instance for Vercel's Python runtime.
 
-The application does not currently require API keys, database credentials, or
-a `.env` file.
+## API
 
-### Processing limit
+All endpoints are same-origin at `/api`.
 
-The maximum working-image size is defined in `app.py`:
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/health` | Health and active limits |
+| `POST` | `/api/compress` | Multipart `file`; returns CAPX bytes and actual metrics in response headers |
+| `POST` | `/api/decompress` | Multipart `file`; returns reconstructed PNG |
+| `POST` | `/api/verify` | Multipart `original` image and `compressed` CAPX; returns pixel equality |
+| `POST` | `/api/diagnostics` | Multipart `file`; returns predicted residual distribution and downsampled maps |
 
-```python
-MAX_UPLOAD_PIXELS = 2_000_000
+Invalid images and malformed CAPX inputs return explicit 4xx responses. The
+backend does not implement a JPEG-LS comparison because that feature was
+removed in the source application.
+
+## Tests and build
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+npm install
+npm test
+npm run build
 ```
 
-Images above this limit are resized before compression. If you change this
-value, consider the available CPU and memory of the deployment environment.
+Tests cover exact rational predictor results against `Fraction`, adaptive
+frequency updates and rescaling, context independence, encoder/decoder state
+synchronization, grayscale/RGB lossless round trips, legacy CAPX decoding,
+corruption and resource-limit handling, metrics, and API behavior. The frontend
+build compiles the module Web Worker and its embedded research and legacy
+codec sources.
+Benchmark definitions, sample measurements, and the optional JPEG-LS setup are
+documented in [`BENCHMARKING.md`](./BENCHMARKING.md).
+See the [`RESEARCH_CONFORMANCE_REPORT.md`](./RESEARCH_CONFORMANCE_REPORT.md) for
+algorithm verification evidence and remaining research limitations.
 
-### Streamlit configuration
+## Deploy to Vercel
 
-The app can be configured through normal Streamlit command-line options. For
-example:
+1. Push this project to the intended GitHub repository and import it in Vercel.
+2. Keep the root directory at the project root. Vercel reads `requirements.txt`
+   and `.python-version` (`3.12`), runs `npm run build`, and serves the Vite
+   `dist/` output via CDN. The FastAPI entrypoint is the root [`app.py`](./app.py);
+   it exports `app`, while the legacy Streamlit app is archived outside
+   Vercel's function bundle. The FastAPI frontend configuration promotes `dist/`
+   to the CDN and excludes the static source files from the Python bundle.
+3. Use the included [`vercel.json`](./vercel.json): build output is `dist` and
+   the Python function's maximum duration is 60 seconds.
+4. Deploy with the Vercel Git integration or `npx vercel --prod`.
+5. Check `/api/health`, then test a small PNG. Review function logs if a request
+   is rejected or reaches its execution limit.
 
-```bash
-streamlit run app.py --server.port 8502
-```
+Vercel's current Python runtime documentation supports FastAPI ASGI entrypoints
+and frontend assets promoted to the CDN with `app.frontend`. Function request
+and response bodies remain limited to 4.5 MB under the default configuration;
+this app's caps intentionally fit below those limits. No paid Vercel service is
+required to use the published size and time limits. See the [official Python
+runtime docs](https://vercel.com/docs/functions/runtimes/python),
+[FastAPI deployment guide](https://vercel.com/docs/frameworks/backend/fastapi),
+and [Function limits](https://vercel.com/docs/functions/limitations) for the
+latest platform details.
 
-The included Dev Container forwards port `8501` and starts the app with:
+## Screenshots
+
+Add current screenshots to `docs/screenshots/` and link them here after
+capturing them:
+
+- `docs/screenshots/workspace.png` — upload and mode selection.
+- `docs/screenshots/results.png` — metrics, previews, and batch chart.
+
+## Project layout
 
 ```text
-streamlit run app.py --server.enableCORS false --server.enableXsrfProtection false
+api/index.py                 FastAPI endpoints
+compression/engine.py        Versioned research codec and legacy dispatch
+compression/legacy_engine.py Preserved static-model CAPX codec
+compression/metrics.py       Shared measured compression metrics
+compression/FORMAT.md        CAPXRC01 format and model parameters
+scripts/benchmark_codecs.py  Isolated original/legacy/research/PNG benchmark
+BENCHMARKING.md              Benchmark methodology and measured sample
+RESEARCH_CONFORMANCE_REPORT.md Research conformance and test evidence
+legacy/streamlit_app.py      Original Streamlit application
+src/App.jsx                  React application and batch workflow
+src/limits.js                Shared upload and pixel limits
+src/workers/codec.worker.js  Lazy Pyodide Web Worker for larger files
+src/PerformanceChart.jsx     Lazy-loaded batch chart
+tests/                       Codec and API tests
+app.py                       Vercel ASGI entrypoint
+vercel.json                  Vercel build/function config
+pyproject.toml               FastAPI static CDN bundling config
 ```
-
-The CORS and XSRF options should be evaluated carefully before using the
-development-container command in a public production deployment.
-
-## 11. Running the Application
-
-From the repository root, activate the virtual environment and run:
-
-```bash
-streamlit run app.py
-```
-
-Then open the URL shown by Streamlit, normally:
-
-```text
-http://localhost:8501
-```
-
-### Running with a specific port
-
-```bash
-streamlit run app.py --server.port 8502
-```
-
-### Running in Codespaces or a Dev Container
-
-The repository includes a Python 3.11 Dev Container. Open the project in
-VS Code or GitHub Codespaces, wait for dependencies to install, and open the
-forwarded **Application** port.
-
-### Typical user flow
-
-1. Upload a supported image.
-2. Select **Start Compression**.
-3. Wait for compression and decompression to complete.
-4. Inspect the displayed metrics.
-5. Confirm the lossless verification result.
-6. Download the desired files.
-
-## 12. API Documentation
-
-CAP-RC+++ does not currently expose a REST API or FastAPI service. Its public
-interface is the Streamlit web UI.
-
-The main internal processing function is:
-
-```python
-process_images(files)
-```
-
-It accepts Streamlit-style uploaded file objects and returns a dictionary
-containing result data used by the UI:
-
-| Key | Purpose |
-| --- | --- |
-| `df` | Pandas summary table |
-| `visuals` | Generated comparison visualizations |
-| `csv_bytes` | CSV results as bytes |
-| `zip_bytes` | ZIP archive as bytes |
-| `per_items` | Per-image download and display data |
-| `charts` | Generated chart paths |
-
-Important codec functions include:
-
-- `prepare_image_for_processing`
-- `rgb_to_ycocg_uint16`
-- `ycocg_to_rgb_uint8`
-- `predict_pixel_weighted`
-- `context_for_pixel`
-- `compress_channel_contextual`
-- `decompress_channel_contextual`
-
-These are internal Python functions and may change without API compatibility
-guarantees.
-
-## 13. Dataset & Data Sources
-
-The project does not download or depend on an external dataset. Input data is
-provided by the user through the Streamlit uploader.
-
-The repository contains sample image assets for manual experiments, including:
-
-- BMP images
-- A TIFF image
-- A coffee-bean BMP image
-
-### Supported formats
-
-- `.bmp`
-- `.tif`
-- `.tiff`
-- `.png`
-
-Images are loaded with Pillow and converted to RGB. The uploaded file size is
-used for the original-size metric. The working image may be resized when it
-exceeds the pixel limit.
-
-Do not upload confidential images to a hosted or shared deployment unless the
-deployment's storage and privacy behavior has been reviewed.
-
-## 14. Methodology & Implementation
-
-### Step 1: Load and normalize the image
-
-The uploaded bytes are opened with Pillow and converted to an RGB NumPy array.
-Images above 2,000,000 pixels are resized with Lanczos resampling.
-
-### Step 2: Apply YCoCg transformation
-
-For each pixel, the application derives luminance and chrominance-like
-components:
-
-- `Co = R - B`
-- `Cg = G - (B + (Co >> 1))`
-- `Y = (B + (Co >> 1)) + (Cg >> 1)`
-
-`Co` and `Cg` are offset by 512 before being stored as unsigned 16-bit values.
-
-### Step 3: Predict pixels
-
-For every channel, the predictor reads:
-
-- `A`: left neighbor
-- `B`: upper neighbor
-- `C`: upper-left neighbor
-
-It calculates horizontal and vertical gradient differences and assigns larger
-weights to smoother neighbors. The predicted value is subtracted from the
-actual value to produce a residual.
-
-### Step 4: Select a context
-
-The absolute difference `abs(A - B)` selects one of four contexts:
-
-| Context | Condition |
-| --- | --- |
-| 0 | Difference `< 4` |
-| 1 | Difference `4–15` |
-| 2 | Difference `16–63` |
-| 3 | Difference `>= 64` |
-
-Each context maintains its own residual symbol distribution.
-
-### Step 5: Build frequency tables
-
-Residuals are offset by `2048` so they can be stored as non-negative symbols.
-The encoder counts symbols in each context, sorts the symbols, and creates
-cumulative frequency tables.
-
-### Step 6: Range encode
-
-The custom range encoder uses a 24-bit state with renormalization at the
-half, quarter, and three-quarter boundaries. The encoded bits are padded to a
-byte boundary and written to the CAPX container.
-
-### Step 7: Write the CAPX container
-
-The binary file contains:
-
-1. The `CAPX` signature
-2. Channel height, width, and residual offset
-3. Symbol counts and frequencies for four contexts per channel
-4. Encoded byte-stream length
-5. Encoded range-coded data
-
-### Step 8: Decode and verify
-
-The decoder reads the metadata, reconstructs cumulative frequencies, decodes
-the residual stream, applies the predictor, converts YCoCg back to RGB, and
-writes a reconstructed PNG.
-
-The application calculates mean squared error and PSNR. A zero mean squared
-error produces infinite PSNR and indicates an exact reconstruction of the
-working image.
-
-## 15. Results & Evaluation
-
-The application reports the following metrics for each image:
-
-### Compression ratio
-
-```text
-Compression ratio = original uploaded size / CAPX compressed size
-```
-
-A ratio above `1.0x` means the CAPX file is smaller than the uploaded file.
-Already-compressed PNG or TIFF files may not become smaller because CAPX also
-stores context metadata and frequency tables.
-
-### Space saved
-
-```text
-Space saved = (1 - compressed size / original size) * 100
-```
-
-### PSNR
-
-PSNR is calculated from the mean squared error between the working RGB image
-and reconstructed RGB image:
-
-```text
-PSNR = 20 * log10(255 / sqrt(MSE))
-```
-
-When `MSE = 0`, PSNR is displayed as `inf`, representing exact reconstruction.
-
-### Visual evaluation
-
-The app displays:
-
-- Original image
-- Reconstructed image
-- Residual map
-
-For multiple images, it also generates compression-ratio and PSNR bar charts.
-
-### Important evaluation condition
-
-For images resized due to the 2,000,000-pixel limit, the lossless check is
-against the resized working image, not the original full-resolution file.
-
-The repository currently has no automated test suite or published benchmark
-dataset. Evaluation should therefore use representative BMP, TIFF, and PNG
-inputs and record the displayed metrics.
-
-## 16. Limitations
-
-- The custom binary format is not a standard image format.
-- A standalone command-line decoder is not currently provided.
-- The format has no version-negotiation mechanism.
-- Large images can require significant CPU time and memory.
-- Images above 2,000,000 pixels are resized before processing.
-- Resizing means the result is not lossless relative to the original
-  full-resolution upload.
-- Already-compressed source files may produce a larger CAPX file.
-- Compression is implemented in Python and may be slower than optimized native
-  codecs.
-- Temporary files are created during processing.
-- Errors are reported in the Streamlit interface rather than a persistent
-  logging system.
-- No automated unit, integration, or regression tests are currently included.
-- No authentication or access-control layer is included.
-- No external dataset, database, or API service is used.
-
-## 17. Future Scope
-
-Potential improvements include:
-
-- Add a standalone CAPX command-line encoder and decoder.
-- Define and version the CAPX file specification.
-- Add file-header validation and corruption detection.
-- Add checksums to detect damaged compressed streams.
-- Add automated unit tests for the encoder and decoder.
-- Add property-based round-trip tests for random image arrays.
-- Add benchmark scripts for compression speed and memory usage.
-- Compare CAP-RC+++ with PNG, TIFF, JPEG-LS, WebP lossless, and other codecs.
-- Add configurable pixel limits and processing settings.
-- Add optional parallel processing for batches.
-- Improve metadata compression to reduce overhead on small images.
-- Add a persistent results history or experiment export format.
-- Add a command-line or REST interface for automated workflows.
-- Add deployment documentation for Streamlit Community Cloud or containers.
-- Add screenshots and a hosted demo link.
-- Add a project license and contribution guidelines.
-
-## 18. Contributing
-
-Contributions are welcome once project contribution rules are formalized.
-
-### Recommended contribution workflow
-
-1. Fork or clone the repository.
-2. Create a focused branch for your change.
-3. Create and activate a Python 3.11 virtual environment.
-4. Install dependencies from `requirements.txt`.
-5. Make a small, focused change.
-6. Run the application and test representative images manually.
-7. Confirm that the working image reconstructs exactly where expected.
-8. Run `git diff --check`.
-9. Update this README when behavior, dependencies, or setup changes.
-10. Submit a pull request describing the change and validation performed.
-
-### Codec-change guidance
-
-When modifying prediction, color conversion, range coding, or the container:
-
-- Test both encoding and decoding together.
-- Test uniform-color, high-contrast, photographic, and small images.
-- Check dimensions and channel ordering.
-- Check zero-error reconstruction.
-- Check behavior for unsupported or corrupted inputs.
-- Document any format-compatibility change.
-
-## 19. License
-
-No license file is currently included in this repository. Until a license is
-added, users should not assume that the code may be redistributed, modified,
-or included in another project.
-
-Project maintainers should add a license file, such as MIT, Apache-2.0, or
-another license appropriate to the project, before public redistribution.
-
-## 20. Authors & Acknowledgements
-
-### Authors
-
-The repository does not currently include a formal author list or maintainer
-metadata. Contributors should be credited through repository history and
-future project documentation.
-
-### Acknowledgements
-
-This project builds on concepts from:
-
-- Predictive image coding
-- YCoCg color transformation
-- Context modeling
-- Entropy coding
-- Arithmetic and range coding
-- Python scientific-computing libraries
-- Streamlit's interactive application framework
-
-The application uses open-source packages listed in
-[`requirements.txt`](./requirements.txt). Their respective licenses and
-notices should be reviewed before redistribution.

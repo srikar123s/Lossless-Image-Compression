@@ -1,8 +1,14 @@
+@"
+
+__pycache__/
+*.pyc
+*.pyo
 .vite/
 .venv/
-.pytest_cache/
-.gradle/
-.gradio/
 venv/
 node_modules/
-tests/
+dist/
+.pytest_cache/
+.env
+.env.local
+"@ | Add-Content -Encoding utf8 .gitignore
